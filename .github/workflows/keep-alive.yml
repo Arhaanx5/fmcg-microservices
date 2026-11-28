@@ -31,3 +31,12 @@ jobs:
             echo "❌ Unexpected status: $STATUS"
             exit 1
           fi
+
+      - name: Ping laritraders-backend /actuator/health
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --max-time 30 \
+            --retry 2 \
+            --retry-delay 5 \
+            https://api.laritraders.store/actuator/health)
+          echo "Backend HTTP Status: $STATUS"
