@@ -11,6 +11,8 @@
     "@whiskeysockets/baileys": "^6.7.9",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
+    "express-rate-limit": "^7.4.1",
+    "helmet": "^8.0.0",
     "pino": "^8.20.0",
     "puppeteer": "^22.6.0",
     "qrcode": "^1.5.3"

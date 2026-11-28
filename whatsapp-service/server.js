@@ -4,6 +4,8 @@ import path from 'path';
 import fs from 'fs';
 import qrcode from 'qrcode';
 import pino from 'pino';
+import helmet from 'helmet';
+import { rateLimit } from 'express-rate-limit';
 import makeWASocket, {
     useMultiFileAuthState,
     DisconnectReason,
@@ -14,11 +16,40 @@ import makeWASocket, {
 dotenv.config();
 
 const app = express();
+
+// ── Security Headers (Helmet) ─────────────────────────────────────────────
+app.use(helmet({
+    contentSecurityPolicy: false // We serve custom HTML, so skip CSP here
+}));
+
+// ── Global Rate Limiter — 120 req/min per IP ──────────────────────────────
+const globalLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests, please slow down.' }
+});
+app.use(globalLimiter);
+
+// ── Strict Rate Limiter for sensitive ops — 5 req/min per IP ─────────────
+const strictLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Rate limit exceeded for this operation.' }
+});
+
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 const PORT = process.env.PORT || 3000;
-const INTERNAL_SECRET = process.env.WA_INTERNAL_SECRET || process.env.INTERNAL_SECRET || 'fmcg_secret_9450480_key';
+const INTERNAL_SECRET = process.env.WA_INTERNAL_SECRET;
+if (!INTERNAL_SECRET) {
+    console.error('[FATAL] WA_INTERNAL_SECRET env var is not set. Refusing to start.');
+    process.exit(1);
+}
 const QUEUE_FILE = path.join(process.cwd(), 'queue.json');
 const DEAD_LETTER_FILE = path.join(process.cwd(), 'dead_letter.json');
 const LOG_FILE = path.join(process.cwd(), 'service.log');
@@ -347,11 +378,16 @@ async function sendWhatsAppMessage(msg) {
 // ═══════════════════════════════════════════════════
 function requireInternalSecret(req, res, next) {
     const provided = req.headers['x-internal-secret'];
-    if (provided !== INTERNAL_SECRET) {
-        log('WARN', 'AUTH', `Rejected request — invalid internal secret from ${req.ip}`);
+    if (!provided || provided !== INTERNAL_SECRET) {
+        log('WARN', 'AUTH', `Rejected request — invalid/missing internal secret from ${req.ip} [${req.method} ${req.path}]`);
         return res.status(403).json({ error: 'Forbidden' });
     }
     next();
+}
+
+function isValidPhone(phone) {
+    const clean = String(phone || '').replace(/\D/g, '');
+    return clean.length >= 10 && clean.length <= 15;
 }
 
 app.use((req, _res, next) => {
@@ -440,20 +476,21 @@ app.get('/', (_req, res) => {
 });
 
 // ── Status ───────────────────────────────────────
-app.get('/status', (_req, res) => {
+app.get('/status', requireInternalSecret, (_req, res) => {
     res.json({ status: clientStatus });
 });
 
 // ── QR Code JSON ─────────────────────────────────
-app.get('/qr', (_req, res) => {
+app.get('/qr', requireInternalSecret, (_req, res) => {
     if (clientStatus === 'CONNECTED') return res.json({ qr: null, message: 'Already connected' });
     res.json({ qr: currentQr, status: clientStatus });
 });
 
 // ── Pairing Code ─────────────────────────────────
-app.get('/pairing-code', async (req, res) => {
+app.get('/pairing-code', requireInternalSecret, strictLimiter, async (req, res) => {
     const phone = req.query.phone;
     if (!phone) return res.status(400).json({ success: false, error: 'Phone query parameter is required (e.g. ?phone=917084285785)' });
+    if (!isValidPhone(phone)) return res.status(400).json({ success: false, error: 'Invalid phone number format' });
     if (clientStatus === 'CONNECTED') return res.json({ success: false, message: 'Already connected' });
     try {
         if (!sock) {
@@ -472,7 +509,7 @@ app.get('/pairing-code', async (req, res) => {
 });
 
 // ── Logout ───────────────────────────────────────
-app.post('/logout', async (_req, res) => {
+app.post('/logout', requireInternalSecret, async (_req, res) => {
     try {
         log('INFO', 'API', 'Logging out WhatsApp session...');
         if (sock) {
@@ -495,6 +532,7 @@ app.post('/logout', async (_req, res) => {
 app.post('/send', requireInternalSecret, (req, res) => {
     const { phone, message, priority = 'normal' } = req.body;
     if (!phone || !message) return res.status(400).json({ error: 'Missing phone or message' });
+    if (!isValidPhone(phone)) return res.status(400).json({ error: 'Invalid phone number format' });
 
     const id = messageQueue.enqueue({ type: 'text', phone, message }, priority);
     res.json({ success: true, messageId: id, queued: true, queueSize: messageQueue.queue.length });
@@ -504,6 +542,7 @@ app.post('/send', requireInternalSecret, (req, res) => {
 app.post('/send-media', requireInternalSecret, (req, res) => {
     const { phone, media, filename, caption, priority = 'normal' } = req.body;
     if (!phone || !media || !filename) return res.status(400).json({ error: 'Missing phone, media, or filename' });
+    if (!isValidPhone(phone)) return res.status(400).json({ error: 'Invalid phone number format' });
 
     const id = messageQueue.enqueue({ type: 'media', phone, media, filename, caption }, priority);
     res.json({ success: true, messageId: id, queued: true, queueSize: messageQueue.queue.length });
@@ -533,7 +572,7 @@ app.post('/send-bulk', requireInternalSecret, (req, res) => {
 });
 
 // ── Queue Stats ───────────────────────────────────
-app.get('/queue/stats', (_req, res) => {
+app.get('/queue/stats', requireInternalSecret, (_req, res) => {
     res.json({ ...messageQueue.getStats(), stats: stats.summary() });
 });
 
@@ -546,12 +585,12 @@ app.delete('/queue', requireInternalSecret, (req, res) => {
 });
 
 // ── View Dead Letters ─────────────────────────────
-app.get('/queue/dead', (_req, res) => {
+app.get('/queue/dead', requireInternalSecret, (_req, res) => {
     res.json({ count: messageQueue.deadLetter.length, messages: messageQueue.deadLetter.slice(-50) });
 });
 
 // ── Retry Dead Letters ────────────────────────────
-app.post('/queue/retry-dead', (_req, res) => {
+app.post('/queue/retry-dead', requireInternalSecret, (_req, res) => {
     if (messageQueue.deadLetter.length === 0) return res.json({ success: true, retried: 0 });
     const revived = messageQueue.deadLetter.map(m => ({
         type: m.type, phone: m.phone, message: m.message,
