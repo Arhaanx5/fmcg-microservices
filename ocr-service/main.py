@@ -383,10 +383,15 @@ async def generate_speech(req: SpeechGenerationRequest):
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY environment variable is not configured.")
 
     voice_name = req.voice_name or "Puck"
-    models_to_try = ["gemini-2.5-flash-preview-tts", "gemini-2.5-flash"]
+    models_to_try = ["gemini-2.5-flash-preview-tts"]
+    tts_instruction = (
+        "Read aloud the following text naturally in an energetic, conversational tone. "
+        "Output ONLY spoken audio for this exact transcript:\n\n"
+        + req.prompt
+    )
 
     payload = {
-        "contents": [{"parts": [{"text": req.prompt}]}],
+        "contents": [{"parts": [{"text": tts_instruction}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {
