@@ -1,0 +1,33 @@
+name: Keep WhatsApp Service Alive
+
+on:
+  schedule:
+    # Every 5 minutes (Render free tier sleeps after 15 min inactivity)
+    - cron: '*/5 * * * *'
+  workflow_dispatch: # Allow manual trigger
+
+jobs:
+  ping:
+    name: Ping laritraders-whatsapp
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Ping /health endpoint
+        run: |
+          echo "Pinging laritraders-whatsapp service at $(date)"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --max-time 30 \
+            --retry 2 \
+            --retry-delay 5 \
+            https://laritraders-whatsapp.onrender.com/health)
+          echo "HTTP Status: $STATUS"
+          if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
+            echo "✅ Service is awake and healthy"
+          elif [ "$STATUS" = "000" ]; then
+            echo "⚠️ Service timed out (was sleeping, now waking up)"
+            exit 0
+          else
+            echo "❌ Unexpected status: $STATUS"
+            exit 1
+          fi
