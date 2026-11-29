@@ -385,7 +385,9 @@ async def generate_speech(req: SpeechGenerationRequest):
 
     voice_name = req.voice_name or "Puck"
     models_to_try = ["gemini-2.5-flash-preview-tts"]
-    spoken_prompt = re.sub(r"\budha+r\b", "udhaar", req.prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\bLari\s*Traders\b", "Laari Traders", req.prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\bLari\b", "Laari", spoken_prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\budha+r\b", "udhaar", spoken_prompt, flags=re.IGNORECASE)
     spoken_prompt = re.sub(r"\bbakaya\b", "bakaaya", spoken_prompt, flags=re.IGNORECASE)
     spoken_prompt = re.sub(r"\bbikri\b", "bikree", spoken_prompt, flags=re.IGNORECASE)
     tts_instruction = (
