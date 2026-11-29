@@ -385,11 +385,12 @@ async def generate_speech(req: SpeechGenerationRequest):
 
     voice_name = req.voice_name or "Puck"
     models_to_try = ["gemini-2.5-flash-preview-tts"]
-    spoken_prompt = re.sub(r"\budha+r\b", "उधार", req.prompt, flags=re.IGNORECASE)
-    spoken_prompt = re.sub(r"\bbakaya\b", "बकाया", spoken_prompt, flags=re.IGNORECASE)
-    spoken_prompt = re.sub(r"\bbikri\b", "बिक्री", spoken_prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\budha+r\b", "udhaar", req.prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\bbakaya\b", "bakaaya", spoken_prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\bbikri\b", "bikree", spoken_prompt, flags=re.IGNORECASE)
     tts_instruction = (
-        "Read aloud the following text naturally in an energetic, conversational tone. "
+        "Use ONE single consistent male Indian speaker voice and steady Indian Hinglish accent from start to finish. "
+        "Never change speaker, pitch, or accent when switching between Hindi and English words. "
         "Output ONLY spoken audio for this exact transcript:\n\n"
         + spoken_prompt
     )
