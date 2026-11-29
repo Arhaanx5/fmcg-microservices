@@ -255,7 +255,7 @@ def audit_and_fix_financial_calculations(items_list: List[Dict[str, Any]]) -> Li
     return items_list
 
 # ── Endpoints ──────────────────────────────────────────────────────────────
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     """Health check endpoint for Render container readiness monitoring."""
     return {
