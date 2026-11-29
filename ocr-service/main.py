@@ -16,6 +16,7 @@ Architectural Features:
 """
 
 import os
+import re
 import json
 import logging
 import base64
@@ -384,10 +385,13 @@ async def generate_speech(req: SpeechGenerationRequest):
 
     voice_name = req.voice_name or "Puck"
     models_to_try = ["gemini-2.5-flash-preview-tts"]
+    spoken_prompt = re.sub(r"\budha+r\b", "उधार", req.prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\bbakaya\b", "बकाया", spoken_prompt, flags=re.IGNORECASE)
+    spoken_prompt = re.sub(r"\bbikri\b", "बिक्री", spoken_prompt, flags=re.IGNORECASE)
     tts_instruction = (
         "Read aloud the following text naturally in an energetic, conversational tone. "
         "Output ONLY spoken audio for this exact transcript:\n\n"
-        + req.prompt
+        + spoken_prompt
     )
 
     payload = {
