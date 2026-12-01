@@ -125,15 +125,15 @@ For each serial number (S No.), extract all of its columns from the same horizon
 For example, for a single row, the 'Item Name', 'Batch Number', 'Expiry Date', 'MRP', 'UOM', 'Total Invoice Cases', 'Price/Piece', and 'Taxable Value' must all belong to that same row.
 
 Please extract each item with:
-1. "name": The exact name of the item.
+1. "name": The exact name of the item (preserve all digits, e.g., "MRP 5|13 GM" not "5|3 GM").
 2. "mrp": Maximum Retail Price per piece/packet.
 3. "batch_number": Alphanumeric batch string (Do NOT confuse with numeric HSN code).
 4. "expiry_date": Format strictly as "YYYY-MM-DD" (convert DD/MM/YY to YYYY-MM-DD).
-5. "invoice_cases": Total purchased cases quantity.
-6. "packs_per_case": Units per case (from UOM column).
+5. "invoice_cases": Total purchased cases quantity (verify: invoice_cases * packs_per_case * buy_price_per_piece ≈ net_amount).
+6. "packs_per_case": Units per case (from UOM / UOM 1 column).
 7. "buy_price_per_piece": Purchase price per piece excluding tax.
 8. "net_amount": Gross row total before discount.
-9. "cst_discount": Total scheme and CST discount amount for this row.
+9. "cst_discount": Sum of GST Discount + Total Scheme Dis. for this row (read the "Total Scheme Dis." column carefully — do NOT default to 0 if a non-zero number is printed).
 10. "taxable_value": Net amount after discount, before GST (taxable_value = net_amount - cst_discount).
 11. "gst_percent": GST percentage rate.
 12. "offer_secondary_received": Free/bonus scheme units received for this product row.
@@ -170,11 +170,11 @@ def compress_image(image_bytes: bytes) -> bytes:
         if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
             img = img.convert('RGB')
             
-        max_size = (1400, 1400)
+        max_size = (1536, 1536)
         img.thumbnail(max_size, Image.Resampling.LANCZOS)
         
         out_io = io.BytesIO()
-        img.save(out_io, format="JPEG", quality=82)
+        img.save(out_io, format="JPEG", quality=92)
         compressed = out_io.getvalue()
         logger.info(f"Compressed image from {len(image_bytes)} to {len(compressed)} bytes.")
         return compressed
@@ -236,23 +236,63 @@ async def execute_gemini_request(
 
 def audit_and_fix_financial_calculations(items_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Audits extracted invoice items and auto-corrects taxable value column misalignments.
-    Ensures taxable_value <= net_amount (net_amount - cst_discount).
+    Audits extracted invoice items and auto-corrects:
+    1. Swapped/misread invoice_cases using net_amount / (buy_price_per_piece * packs_per_case).
+    2. Discount vs taxable_value consistency (taxable_value = net_amount - cst_discount).
     """
     for item in items_list:
-        if isinstance(item, dict):
-            net_amt = float(item.get("net_amount", 0) or 0)
-            cst_disc = float(item.get("cst_discount", 0) or 0)
-            taxable = float(item.get("taxable_value", 0) or 0)
-            
-            # If taxable > net_amount, AI read wrong column — apply auto-correction
-            if net_amt > 0 and taxable > net_amt:
-                corrected = round(max(0.0, net_amt - cst_disc), 2)
+        if not isinstance(item, dict):
+            continue
+
+        net_amt = float(item.get("net_amount", 0) or 0)
+        cst_disc = float(item.get("cst_discount", 0) or 0)
+        taxable = float(item.get("taxable_value", 0) or 0)
+        buy_price = float(item.get("buy_price_per_piece", 0) or 0)
+        packs_per_case = int(item.get("packs_per_case", 0) or 0)
+        cases = int(item.get("invoice_cases", 0) or 0)
+
+        # 1. Verify invoice_cases mathematically against net_amount
+        if net_amt > 0 and buy_price > 0 and packs_per_case > 0:
+            per_case_cost = buy_price * packs_per_case
+            expected_cases = round(net_amt / per_case_cost)
+            if expected_cases >= 1 and expected_cases != cases:
+                expected_net = expected_cases * per_case_cost
+                tolerance = max(2.0, net_amt * 0.01)
+                if abs(net_amt - expected_net) <= tolerance:
+                    logger.warning(
+                        f"Cases Audit Corrected for '{item.get('name')}': "
+                        f"was {cases}, corrected to {expected_cases} "
+                        f"(net={net_amt}, per_case={per_case_cost:.2f})"
+                    )
+                    item["invoice_cases"] = expected_cases
+
+        # 2. If taxable > net_amount, AI read wrong column — apply auto-correction
+        if net_amt > 0 and taxable > net_amt:
+            corrected = round(max(0.0, net_amt - cst_disc), 2)
+            logger.warning(
+                f"Financial Audit Corrected taxable_value for '{item.get('name')}': "
+                f"was {taxable}, corrected to {corrected} (net={net_amt}, disc={cst_disc})"
+            )
+            item["taxable_value"] = corrected
+            taxable = corrected
+
+        # 3. Keep cst_discount and taxable_value in sync
+        if net_amt > 0 and cst_disc > 0 and abs(taxable - net_amt) < 0.01:
+            corrected = round(max(0.0, net_amt - cst_disc), 2)
+            logger.warning(
+                f"Discount Sync Corrected taxable_value for '{item.get('name')}': "
+                f"was {taxable}, corrected to {corrected} (net={net_amt}, disc={cst_disc})"
+            )
+            item["taxable_value"] = corrected
+        elif net_amt > 0 and 0 < taxable < net_amt and cst_disc == 0:
+            inferred_disc = round(net_amt - taxable, 2)
+            if inferred_disc >= 0.05:
                 logger.warning(
-                    f"Financial Audit Corrected taxable_value for '{item.get('name')}': "
-                    f"was {taxable}, corrected to {corrected} (net={net_amt}, disc={cst_disc})"
+                    f"Discount Audit Inferred cst_discount for '{item.get('name')}': "
+                    f"{inferred_disc} (net={net_amt}, taxable={taxable})"
                 )
-                item["taxable_value"] = corrected
+                item["cst_discount"] = inferred_disc
+
     return items_list
 
 # ── Endpoints ──────────────────────────────────────────────────────────────
