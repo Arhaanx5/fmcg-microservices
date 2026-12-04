@@ -428,9 +428,6 @@ async def generate_speech(req: SpeechGenerationRequest):
     Generates high-definition neural voice audio via Gemini 2.5 Flash TTS.
     Returns standard audio/wav base64 data URL for direct browser playback.
     """
-    if not API_KEY:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY environment variable is not configured.")
-
     voice_name = req.voice_name or "Puck"
     models_to_try = ["gemini-2.5-flash-preview-tts"]
     spoken_prompt = re.sub(r"\bLari\s*Traders\b", "Laari Traders", req.prompt, flags=re.IGNORECASE)
@@ -462,36 +459,63 @@ async def generate_speech(req: SpeechGenerationRequest):
     headers = {"Content-Type": "application/json"}
     last_error = None
 
-    for model_name in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-        logger.info(f"Attempting Gemini TTS generation with model {model_name} (Voice: {voice_name})...")
-        try:
-            res = await asyncio.to_thread(requests.post, url, json=payload, headers=headers, timeout=45)
-            if res.status_code == 200:
-                res_data = res.json()
-                cand = res_data.get('candidates', [{}])[0]
-                part = cand.get('content', {}).get('parts', [{}])[0]
-                inline_data = part.get('inlineData')
-                if inline_data and 'data' in inline_data:
-                    raw_pcm_b64 = inline_data['data']
-                    pcm_bytes = base64.b64decode(raw_pcm_b64)
-                    wav_bytes = pcm_to_wav(pcm_bytes, sample_rate=24000, channels=1, bits_per_sample=16)
-                    wav_b64 = base64.b64encode(wav_bytes).decode('utf-8')
-                    logger.info(f"Generated {len(wav_bytes)} bytes WAV audio successfully.")
-                    return {
-                        "success": True,
-                        "audioBase64": f"data:audio/wav;base64,{wav_b64}",
-                        "voice": voice_name,
-                        "format": "wav"
-                    }
-            else:
-                logger.warning(f"TTS Model {model_name} failed ({res.status_code}): {res.text[:200]}")
-                last_error = f"HTTP {res.status_code}: {res.text[:200]}"
-        except Exception as exc:
-            logger.error(f"Error during Gemini TTS with {model_name}: {exc}")
-            last_error = str(exc)
+    if API_KEY:
+        for model_name in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
+            logger.info(f"Attempting Gemini TTS generation with model {model_name} (Voice: {voice_name})...")
+            try:
+                res = await asyncio.to_thread(requests.post, url, json=payload, headers=headers, timeout=45)
+                if res.status_code == 200:
+                    res_data = res.json()
+                    cand = res_data.get('candidates', [{}])[0]
+                    part = cand.get('content', {}).get('parts', [{}])[0]
+                    inline_data = part.get('inlineData')
+                    if inline_data and 'data' in inline_data:
+                        raw_pcm_b64 = inline_data['data']
+                        pcm_bytes = base64.b64decode(raw_pcm_b64)
+                        wav_bytes = pcm_to_wav(pcm_bytes, sample_rate=24000, channels=1, bits_per_sample=16)
+                        wav_b64 = base64.b64encode(wav_bytes).decode('utf-8')
+                        logger.info(f"Generated {len(wav_bytes)} bytes WAV audio successfully.")
+                        return {
+                            "success": True,
+                            "audioBase64": f"data:audio/wav;base64,{wav_b64}",
+                            "voice": voice_name,
+                            "format": "wav"
+                        }
+                else:
+                    logger.warning(f"TTS Model {model_name} failed ({res.status_code}): {res.text[:200]}")
+                    last_error = f"HTTP {res.status_code}: {res.text[:200]}"
+            except Exception as exc:
+                logger.error(f"Error during Gemini TTS with {model_name}: {exc}")
+                last_error = str(exc)
+    else:
+        last_error = "GEMINI_API_KEY not configured"
 
-    raise HTTPException(status_code=500, detail=f"Gemini TTS generation failed. Last error: {last_error}")
+    # Fallback to free unlimited Microsoft Edge Neural TTS (Indian Male)
+    try:
+        import edge_tts
+        edge_voice = "en-IN-PrabhatNeural"
+        logger.info(f"Falling back to edge-tts ({edge_voice})...")
+        communicate = edge_tts.Communicate(spoken_prompt, edge_voice)
+        audio_chunks = []
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_chunks.append(chunk["data"])
+        mp3_bytes = b"".join(audio_chunks)
+        if mp3_bytes:
+            mp3_b64 = base64.b64encode(mp3_bytes).decode("utf-8")
+            logger.info(f"Generated {len(mp3_bytes)} bytes MP3 audio via edge-tts fallback.")
+            return {
+                "success": True,
+                "audioBase64": f"data:audio/mpeg;base64,{mp3_b64}",
+                "voice": edge_voice,
+                "format": "mp3"
+            }
+    except Exception as edge_err:
+        logger.error(f"edge-tts fallback failed: {edge_err}")
+        last_error = f"{last_error}; edge-tts: {edge_err}"
+
+    raise HTTPException(status_code=500, detail=f"TTS generation failed. Last error: {last_error}")
 
 if __name__ == "__main__":
     import uvicorn

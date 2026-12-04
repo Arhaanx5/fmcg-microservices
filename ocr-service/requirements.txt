@@ -4,3 +4,4 @@ python-multipart>=0.0.9
 pydantic>=2.7.0
 pillow>=10.3.0
 requests>=2.31.0
+edge-tts>=6.1.12
