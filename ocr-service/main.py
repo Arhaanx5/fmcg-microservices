@@ -75,7 +75,7 @@ FALLBACK_MODELS: List[str] = [
     "gemini-2.5-flash",
     "gemini-flash-latest",
     "gemini-2.5-flash-lite",
-    "gemini-2.5-pro"
+    "gemini-3.8-flash"
 ]
 
 # ── Data Transfer Objects (DTOs) ────────────────────────────────────────────
@@ -95,6 +95,7 @@ class InvoiceItem(BaseModel):
 
 class ScanResponse(BaseModel):
     invoice_number: Optional[str] = None
+    invoice_date: Optional[str] = None
     rawItems: List[InvoiceItem]
 
 class TextGenerationRequest(BaseModel):
@@ -115,6 +116,7 @@ Scan the uploaded image of the tax invoice.
 
 First, look at the header area of the invoice and extract:
 - "invoice_number": Locate and extract the Invoice Number (or Bill Number / Inv No., e.g., '26-27/SA-0821', 'SA-0820'). If not found, return null.
+- "invoice_date": Locate and extract the Invoice Date / Bill Date and format strictly as "YYYY-MM-DD" (convert DD/MM/YYYY or DD-MM-YY to YYYY-MM-DD). If not found, return null.
 
 Next, parse the listed invoice items. The invoice is a structured table with the following columns:
 S No. | Item Name | Hsn Code | Batch Number | Expiry Date | MRP | UOM | Total Invoice Cases | Price/Piece | Net Amt. | GST Discount (%) | GST Discount | Total Scheme Dis. | Taxable Value | GST (%)
@@ -138,7 +140,7 @@ Please extract each item with:
 11. "gst_percent": GST percentage rate.
 12. "offer_secondary_received": Free/bonus scheme units received for this product row.
 
-Return a JSON object with keys "invoice_number" and "rawItems". Do not include markdown code block explanations outside the JSON.
+Return a JSON object with keys "invoice_number", "invoice_date", and "rawItems". Do not include markdown code block explanations outside the JSON.
 """
 
 # ── Helper Utilities ───────────────────────────────────────────────────────
@@ -214,9 +216,15 @@ async def execute_gemini_request(
     for model_name in FALLBACK_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
         logger.info(f"Attempting Gemini API request with model: {model_name}...")
-        
+
+        model_gen_config = dict(generation_config)
+        if "2.5-flash" in model_name:
+            model_gen_config["thinkingConfig"] = {"thinkingBudget": 256}
+        model_payload = dict(payload)
+        model_payload["generationConfig"] = model_gen_config
+
         try:
-            res = await asyncio.to_thread(requests.post, url, json=payload, headers=headers)
+            res = await asyncio.to_thread(requests.post, url, json=model_payload, headers=headers, timeout=25)
             if res.status_code == 200:
                 res_data = res.json()
                 text = res_data['candidates'][0]['content']['parts'][0]['text'].strip()
@@ -458,7 +466,7 @@ async def generate_speech(req: SpeechGenerationRequest):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
         logger.info(f"Attempting Gemini TTS generation with model {model_name} (Voice: {voice_name})...")
         try:
-            res = await asyncio.to_thread(requests.post, url, json=payload, headers=headers)
+            res = await asyncio.to_thread(requests.post, url, json=payload, headers=headers, timeout=45)
             if res.status_code == 200:
                 res_data = res.json()
                 cand = res_data.get('candidates', [{}])[0]
