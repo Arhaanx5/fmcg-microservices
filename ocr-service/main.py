@@ -449,10 +449,10 @@ async def generate_speech(req: SpeechGenerationRequest):
     }
     is_female_voice = voice_name.strip().lower() in female_voices
     models_to_try = [
-        "gemini-3.8-flash-tts",
-        "gemini-3.8-flash-lite-tts",
-        "gemini-3.1-flash-tts-preview",
         "gemini-2.5-flash-preview-tts",
+        "gemini-3.8-flash-tts",
+        "gemini-3.1-flash-tts-preview",
+        "gemini-3.8-flash-lite-tts",
     ]
     spoken_prompt = re.sub(r"\bLari\s*Traders\b", "Laari Traders", req.prompt, flags=re.IGNORECASE)
     spoken_prompt = re.sub(r"\bLari\b", "Laari", spoken_prompt, flags=re.IGNORECASE)
