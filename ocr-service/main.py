@@ -429,7 +429,12 @@ async def generate_speech(req: SpeechGenerationRequest):
     Returns standard audio/wav base64 data URL for direct browser playback.
     """
     voice_name = req.voice_name or "Puck"
-    models_to_try = ["gemini-2.5-flash-preview-tts"]
+    models_to_try = [
+        "gemini-3.8-flash-tts",
+        "gemini-3.8-flash-lite-tts",
+        "gemini-3.1-flash-tts-preview",
+        "gemini-2.5-flash-preview-tts",
+    ]
     spoken_prompt = re.sub(r"\bLari\s*Traders\b", "Laari Traders", req.prompt, flags=re.IGNORECASE)
     spoken_prompt = re.sub(r"\bLari\b", "Laari", spoken_prompt, flags=re.IGNORECASE)
     spoken_prompt = re.sub(r"\budha+r\b", "udhaar", spoken_prompt, flags=re.IGNORECASE)
@@ -494,7 +499,7 @@ async def generate_speech(req: SpeechGenerationRequest):
     # Fallback to free unlimited Microsoft Edge Neural TTS (Indian Male)
     try:
         import edge_tts
-        edge_voice = "en-IN-PrabhatNeural"
+        edge_voice = "hi-IN-MadhurNeural"
         logger.info(f"Falling back to edge-tts ({edge_voice})...")
         communicate = edge_tts.Communicate(spoken_prompt, edge_voice)
         audio_chunks = []
