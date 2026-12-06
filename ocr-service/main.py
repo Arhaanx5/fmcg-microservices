@@ -70,13 +70,25 @@ def verify_internal_secret(x_internal_secret: Optional[str] = Header(None)):
             logger.warning("Unauthorized access attempt to OCR endpoint: invalid or missing X-Internal-Secret")
             raise HTTPException(status_code=403, detail="Forbidden: Invalid or missing X-Internal-Secret")
 
-# Ordered list of stable Gemini models for automatic fallback retry
-FALLBACK_MODELS: List[str] = [
+# Dedicated Gemini model pools so Chat/Briefing traffic never exhausts Invoice OCR quota
+OCR_MODELS: List[str] = [
     "gemini-2.5-flash",
-    "gemini-flash-latest",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
     "gemini-2.5-flash-lite",
-    "gemini-3.8-flash"
 ]
+
+TEXT_MODELS: List[str] = [
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
+]
+
+FALLBACK_MODELS: List[str] = OCR_MODELS
 
 # ── Data Transfer Objects (DTOs) ────────────────────────────────────────────
 class InvoiceItem(BaseModel):
@@ -187,7 +199,8 @@ def compress_image(image_bytes: bytes) -> bytes:
 async def execute_gemini_request(
     parts: List[Dict[str, Any]], 
     json_mode: bool = False,
-    system_instruction: Optional[str] = None
+    system_instruction: Optional[str] = None,
+    models: Optional[List[str]] = None
 ) -> str:
     """
     Executes a Gemini API request with automatic multi-model fallback retry.
@@ -213,7 +226,7 @@ async def execute_gemini_request(
     headers = {"Content-Type": "application/json"}
     last_error: Optional[str] = None
 
-    for model_name in FALLBACK_MODELS:
+    for model_name in (models or FALLBACK_MODELS):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
         logger.info(f"Attempting Gemini API request with model: {model_name}...")
 
@@ -350,7 +363,7 @@ async def scan_invoice(file: UploadFile = File(...)):
             }
         ]
 
-        raw_ai_output = await execute_gemini_request(parts, json_mode=True)
+        raw_ai_output = await execute_gemini_request(parts, json_mode=True, models=OCR_MODELS)
         cleaned_json_str = strip_json_fences(raw_ai_output)
         parsed_data = json.loads(cleaned_json_str)
 
@@ -387,7 +400,7 @@ async def scan_invoice(file: UploadFile = File(...)):
 async def generate_text(req: TextGenerationRequest):
     """Generates free-form AI text or copilot recommendations."""
     parts = [{"text": req.prompt}]
-    text = await execute_gemini_request(parts, json_mode=False)
+    text = await execute_gemini_request(parts, json_mode=False, models=TEXT_MODELS)
     return {"text": text}
 
 @app.post("/ocr/parse-structured", dependencies=[Depends(verify_internal_secret)])
@@ -397,7 +410,8 @@ async def parse_structured(req: StructuredRequest):
     response_text = await execute_gemini_request(
         parts, 
         json_mode=True, 
-        system_instruction=req.systemInstruction
+        system_instruction=req.systemInstruction,
+        models=TEXT_MODELS
     )
     
     cleaned = strip_json_fences(response_text)
