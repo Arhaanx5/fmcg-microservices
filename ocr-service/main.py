@@ -443,6 +443,12 @@ async def generate_speech(req: SpeechGenerationRequest):
     Returns standard audio/wav base64 data URL for direct browser playback.
     """
     voice_name = req.voice_name or "Puck"
+    female_voices = {
+        "kore", "aoede", "leda", "zephyr", "callirrhoe",
+        "despina", "erinome", "achernar", "autonoe", "laomedeia",
+    }
+    is_female_voice = voice_name.strip().lower() in female_voices
+    gender_label = "female" if is_female_voice else "male"
     models_to_try = [
         "gemini-3.8-flash-tts",
         "gemini-3.8-flash-lite-tts",
@@ -455,7 +461,7 @@ async def generate_speech(req: SpeechGenerationRequest):
     spoken_prompt = re.sub(r"\bbakaya\b", "bakaaya", spoken_prompt, flags=re.IGNORECASE)
     spoken_prompt = re.sub(r"\bbikri\b", "bikree", spoken_prompt, flags=re.IGNORECASE)
     tts_instruction = (
-        "Use ONE single consistent male Indian speaker voice and steady Indian Hinglish accent from start to finish. "
+        f"Use ONE single consistent {gender_label} Indian speaker voice and steady Indian Hinglish accent from start to finish. "
         "Never change speaker, pitch, or accent when switching between Hindi and English words. "
         "Output ONLY spoken audio for this exact transcript:\n\n"
         + spoken_prompt
@@ -510,10 +516,10 @@ async def generate_speech(req: SpeechGenerationRequest):
     else:
         last_error = "GEMINI_API_KEY not configured"
 
-    # Fallback to free unlimited Microsoft Edge Neural TTS (Indian Male)
+    # Fallback to free unlimited Microsoft Edge Neural TTS
     try:
         import edge_tts
-        edge_voice = "hi-IN-MadhurNeural"
+        edge_voice = "en-IN-NeerjaExpressiveNeural" if is_female_voice else "hi-IN-MadhurNeural"
         logger.info(f"Falling back to edge-tts ({edge_voice})...")
         communicate = edge_tts.Communicate(spoken_prompt, edge_voice)
         audio_chunks = []
