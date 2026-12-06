@@ -462,31 +462,7 @@ async def generate_speech(req: SpeechGenerationRequest):
 
     last_error = None
 
-    # Primary: Natural Indian Hinglish Neural TTS via edge-tts (fast, expressive, zero robotic accent)
-    try:
-        import edge_tts
-        edge_voice = "en-IN-NeerjaExpressiveNeural" if is_female_voice else "hi-IN-MadhurNeural"
-        logger.info(f"Generating natural Indian Hinglish voice via edge-tts ({edge_voice})...")
-        communicate = edge_tts.Communicate(spoken_prompt, edge_voice)
-        audio_chunks = []
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_chunks.append(chunk["data"])
-        mp3_bytes = b"".join(audio_chunks)
-        if mp3_bytes:
-            mp3_b64 = base64.b64encode(mp3_bytes).decode("utf-8")
-            logger.info(f"Generated {len(mp3_bytes)} bytes MP3 audio via edge-tts ({edge_voice}).")
-            return {
-                "success": True,
-                "audioBase64": f"data:audio/mpeg;base64,{mp3_b64}",
-                "voice": edge_voice,
-                "format": "mp3"
-            }
-    except Exception as edge_err:
-        logger.warning(f"edge-tts primary failed, falling back to Gemini TTS: {edge_err}")
-        last_error = f"edge-tts: {edge_err}"
-
-    # Fallback: Gemini TTS (pass ONLY spoken_prompt so no extra instruction text is read aloud)
+    # Primary: Gemini Native Neural TTS (pass ONLY spoken_prompt so no extra instruction text is read aloud)
     payload = {
         "contents": [{"parts": [{"text": spoken_prompt}]}],
         "generationConfig": {
@@ -506,7 +482,7 @@ async def generate_speech(req: SpeechGenerationRequest):
     if API_KEY:
         for model_name in models_to_try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-            logger.info(f"Attempting Gemini TTS fallback with model {model_name} (Voice: {voice_name})...")
+            logger.info(f"Attempting Gemini TTS generation with model {model_name} (Voice: {voice_name})...")
             try:
                 res = await asyncio.to_thread(requests.post, url, json=payload, headers=headers, timeout=45)
                 if res.status_code == 200:
@@ -519,7 +495,7 @@ async def generate_speech(req: SpeechGenerationRequest):
                         pcm_bytes = base64.b64decode(raw_pcm_b64)
                         wav_bytes = pcm_to_wav(pcm_bytes, sample_rate=24000, channels=1, bits_per_sample=16)
                         wav_b64 = base64.b64encode(wav_bytes).decode('utf-8')
-                        logger.info(f"Generated {len(wav_bytes)} bytes WAV audio successfully.")
+                        logger.info(f"Generated {len(wav_bytes)} bytes WAV audio successfully via {model_name} ({voice_name}).")
                         return {
                             "success": True,
                             "audioBase64": f"data:audio/wav;base64,{wav_b64}",
@@ -533,7 +509,31 @@ async def generate_speech(req: SpeechGenerationRequest):
                 logger.error(f"Error during Gemini TTS with {model_name}: {exc}")
                 last_error = str(exc)
     else:
-        last_error = f"{last_error}; GEMINI_API_KEY not configured"
+        last_error = "GEMINI_API_KEY not configured"
+
+    # Fallback: Microsoft Edge Neural TTS if all Gemini TTS models fail/rate-limit
+    try:
+        import edge_tts
+        edge_voice = "en-IN-NeerjaExpressiveNeural" if is_female_voice else "hi-IN-MadhurNeural"
+        logger.info(f"Falling back to edge-tts ({edge_voice})...")
+        communicate = edge_tts.Communicate(spoken_prompt, edge_voice)
+        audio_chunks = []
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_chunks.append(chunk["data"])
+        mp3_bytes = b"".join(audio_chunks)
+        if mp3_bytes:
+            mp3_b64 = base64.b64encode(mp3_bytes).decode("utf-8")
+            logger.info(f"Generated {len(mp3_bytes)} bytes MP3 audio via edge-tts fallback ({edge_voice}).")
+            return {
+                "success": True,
+                "audioBase64": f"data:audio/mpeg;base64,{mp3_b64}",
+                "voice": edge_voice,
+                "format": "mp3"
+            }
+    except Exception as edge_err:
+        logger.error(f"edge-tts fallback failed: {edge_err}")
+        last_error = f"{last_error}; edge-tts: {edge_err}"
 
     raise HTTPException(status_code=500, detail=f"TTS generation failed. Last error: {last_error}")
 
