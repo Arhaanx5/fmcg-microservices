@@ -524,7 +524,7 @@ class GeminiClient:
             import edge_tts
 
             edge_voice = (
-                "en-IN-NeerjaExpressiveNeural"
+                "hi-IN-SwaraNeural"
                 if is_female_voice
                 else "hi-IN-MadhurNeural"
             )

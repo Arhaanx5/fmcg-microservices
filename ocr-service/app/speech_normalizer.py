@@ -46,7 +46,10 @@ _MASTER_SPEECH_RE: re.Pattern[str] = re.compile(
     # 4. Uppercase acronyms spaced out for clear Indian pronunciation
     r"\b(?P<acronym>GST|MRP|COD|UAT|PDF)\b"
     r"|"
-    # 5. Stray markdown characters that TTS engines may read literally
+    # 5. Word/acronym separators like MRP/GST -> " aur " (preserves dates 12/06/2026)
+    r"(?P<slash>(?<=[A-Za-z])/(?=[A-Za-z]))"
+    r"|"
+    # 6. Stray markdown characters that TTS engines may read literally
     r"(?P<markdown>[*_`#]+)"
     r"|"
     # 6. Repeated horizontal whitespace
@@ -73,6 +76,8 @@ def _speech_replace(match: re.Match[str]) -> str:
         return _preserve_initial_case(match.group("bikri"), "bikree")
     if group == "acronym":
         return _ACRONYM_MAP[match.group("acronym")]
+    if group == "slash":
+        return " aur "
     if group == "markdown":
         return ""
     if group == "spaces":
