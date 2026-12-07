@@ -330,17 +330,6 @@ class MessageQueue {
         this.save();
         return count;
     }
-            const count = this.deadLetter.length;
-            this.deadLetter = [];
-            this.save();
-            return count;
-        } else {
-            const count = this.queue.length;
-            this.queue = [];
-            this.save();
-            return count;
-        }
-    }
 }
 
 const messageQueue = new MessageQueue();
