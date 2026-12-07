@@ -189,7 +189,7 @@ def test_normalize_hinglish_for_speech() -> None:
     assert "14,500 rupaye" in normalized
     assert "500 rupaye" in normalized
     assert "udhaar" in normalized
-    assert "bakaaya" in normalized
+    assert "बकाया" in normalized
     assert "G S T" in normalized
     assert "M R P" in normalized
     assert "P D F" in normalized

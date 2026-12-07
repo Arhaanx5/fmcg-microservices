@@ -68,7 +68,7 @@ def _speech_replace(match: re.Match[str]) -> str:
     if group == "udhar":
         return _preserve_initial_case(match.group("udhar"), "udhaar")
     if group == "bakaya":
-        return _preserve_initial_case(match.group("bakaya"), "bakaaya")
+        return "बकाया"
     if group == "bikri":
         return _preserve_initial_case(match.group("bikri"), "bikree")
     if group == "acronym":
