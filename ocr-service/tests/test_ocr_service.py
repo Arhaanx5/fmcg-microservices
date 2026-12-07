@@ -192,6 +192,7 @@ def test_normalize_hinglish_for_speech() -> None:
     assert "उधार" in normalized
     assert "बकाया" in normalized
     assert "GST और MRP" in normalized
+    assert "पीडीएफ" in normalized
     assert "12/06/2026" in normalized
     assert "**" not in normalized
 

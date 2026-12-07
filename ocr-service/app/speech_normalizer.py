@@ -23,6 +23,9 @@ _HINGLISH_DEVANAGARI_MAP: dict[str, str] = {
     "subah": "सुबह",
     "bhai": "भाई",
     "bhaiya": "भैया",
+    "cod": "सीओडी",
+    "pdf": "पीडीएफ",
+    "uat": "यूएटी",
 }
 
 # Single-pass master pattern covering greetings, currency, Hinglish phonetics,
@@ -40,7 +43,7 @@ _MASTER_SPEECH_RE: re.Pattern[str] = re.compile(
     r"|"
     r"\b(?P<lari>(?i:Lari))\b"
     r"|"
-    r"\b(?P<hinglish>(?i:udha+r|baka+ya|bikr(?:i|ee)|rupaye|rupees|duka+n|maal|mahine|subah|bhai(?:ya)?))\b"
+    r"\b(?P<hinglish>(?i:udha+r|baka+ya|bikr(?:i|ee)|rupaye|rupees|duka+n|maal|mahine|subah|bhai(?:ya)?)|COD|PDF|UAT)\b"
     r"|"
     # 4. Word/acronym separators like MRP/GST -> " और " (preserves dates 12/06/2026)
     r"(?P<slash>(?<=[A-Za-z])/(?=[A-Za-z]))"
