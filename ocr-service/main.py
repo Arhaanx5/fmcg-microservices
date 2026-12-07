@@ -377,7 +377,10 @@ async def parse_structured(
     )
     cleaned = strip_json_fences(response_text)
     try:
-        return json.loads(cleaned)
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            return parsed[0]
+        return parsed
     except json.JSONDecodeError:
         return {"rawText": response_text}
 

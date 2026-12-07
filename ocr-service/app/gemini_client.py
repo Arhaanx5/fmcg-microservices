@@ -13,7 +13,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.cache import ModelCooldownTracker, TTLLRUCache, key_prefix, sha256_key
-from app.ocr_utils import compress_pcm_or_wav_to_mp3
+from app.ocr_utils import compress_pcm_or_wav_to_mp3, strip_json_fences
 from app.speech_normalizer import (
     normalize_hinglish_for_speech,
     try_fast_parse_voice_intent,
@@ -341,11 +341,22 @@ class GeminiClient:
                         text = _extract_text_from_response(res.json())
                         self.cooldown_tracker.mark_success(kp, model_name)
                         if use_cache and effective_cache_key and text:
-                            self.content_cache.set(
-                                effective_cache_key,
-                                text,
-                                ttl_seconds=cache_ttl_seconds,
-                            )
+                            should_cache = True
+                            if json_mode:
+                                try:
+                                    json.loads(strip_json_fences(text))
+                                except Exception:
+                                    should_cache = False
+                                    logger.warning(
+                                        "Skipping content cache for invalid JSON response (model=%s).",
+                                        model_name,
+                                    )
+                            if should_cache:
+                                self.content_cache.set(
+                                    effective_cache_key,
+                                    text,
+                                    ttl_seconds=cache_ttl_seconds,
+                                )
                         logger.info(
                             "Gemini request succeeded (model=%s, key=%s...).",
                             model_name,
