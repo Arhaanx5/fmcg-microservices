@@ -1,127 +1,43 @@
 """
-FMCG Invoice OCR & AI Text Generation Microservice
---------------------------------------------------
-Senior Engineering Clean Implementation (Python FastAPI)
-
-This microservice handles:
-1. Invoice Image OCR Parsing (/ocr/scan-invoice) via Gemini Multimodal.
-2. AI Text & Business Insights Generation (/ocr/generate-text).
-3. Structured JSON Parsing (/ocr/parse-structured).
-
-Architectural Features:
-- Multi-Model Gemini API Fallback (Bypasses rate limits & 503 capacity issues).
-- Image Compression & EXIF Auto-Rotation (Speeds up upload latency).
-- Server-side Financial Calculations Validation (Auto-corrects invoice taxable values).
-- Clean JSON Code-Fence Stripping.
+FMCG Invoice OCR & AI Text/Speech Microservice
+----------------------------------------------
+FastAPI entrypoint delegating caching, Hinglish speech normalization, PDF/image
+preprocessing, audio compression, and pooled async Gemini calls to ``app/``.
 """
 
-import os
-import re
+from __future__ import annotations
+
+import base64
 import json
 import logging
-import base64
-import asyncio
-import io
-import struct
-import requests
-from typing import List, Optional, Dict, Any
+import os
+from contextlib import asynccontextmanager
+from typing import Any, Optional
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Header, Depends
+import httpx
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from PIL import Image, ImageOps
+from pydantic import BaseModel, model_validator
 
-# ── Logging Configuration ──────────────────────────────────────────────────
+from app.gemini_client import (
+    FALLBACK_MODELS,
+    OCR_MODELS,
+    TEXT_MODELS,
+    GeminiClient,
+)
+from app.ocr_utils import (
+    audit_and_fix_financial_calculations,
+    compress_invoice_image,
+    extract_digital_pdf_text,
+    strip_json_fences,
+)
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s"
+    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
 )
 logger = logging.getLogger("ocr-service")
 
-# ── FastAPI App Initialization ──────────────────────────────────────────────
-app = FastAPI(
-    title="FMCG Invoice OCR & AI Text Service",
-    version="2.0.0",
-    description="High-performance microservice for processing invoice images and AI business copilot text generation."
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ── Environment & Config ────────────────────────────────────────────────────
-API_KEY = os.environ.get("GEMINI_API_KEY")
-if not API_KEY:
-    logger.warning("⚠️ GEMINI_API_KEY environment variable is missing! AI calls will fail until configured.")
-
-INTERNAL_SECRET = os.environ.get("WA_INTERNAL_SECRET") or os.environ.get("INTERNAL_SECRET") or os.environ.get("OCR_INTERNAL_SECRET")
-
-def verify_internal_secret(x_internal_secret: Optional[str] = Header(None)):
-    """
-    Enforces secret authorization between Spring Boot backend and Python OCR service.
-    Protects Gemini AI quota from unauthorized external public invocations.
-    """
-    if INTERNAL_SECRET:
-        if not x_internal_secret or x_internal_secret.strip() != INTERNAL_SECRET.strip():
-            logger.warning("Unauthorized access attempt to OCR endpoint: invalid or missing X-Internal-Secret")
-            raise HTTPException(status_code=403, detail="Forbidden: Invalid or missing X-Internal-Secret")
-
-# Dedicated Gemini model pools so Chat/Briefing traffic never exhausts Invoice OCR quota
-OCR_MODELS: List[str] = [
-    "gemini-2.5-flash",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash-lite",
-]
-
-TEXT_MODELS: List[str] = [
-    "gemini-2.5-flash-lite",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
-]
-
-FALLBACK_MODELS: List[str] = OCR_MODELS
-
-# ── Data Transfer Objects (DTOs) ────────────────────────────────────────────
-class InvoiceItem(BaseModel):
-    name: str
-    mrp: float = 0.0
-    batch_number: Optional[str] = None
-    expiry_date: Optional[str] = None
-    invoice_cases: int = 1
-    packs_per_case: int = 1
-    buy_price_per_piece: float = 0.0
-    net_amount: float = 0.0           # Gross row amount before scheme discounts
-    cst_discount: float = 0.0         # Sum of scheme, CST, and cash discounts
-    taxable_value: float = 0.0        # Net taxable value after discount, before GST
-    gst_percent: float = 5.0          # Applicable GST percentage rate
-    offer_secondary_received: int = 0 # Free or scheme offer bonus units
-
-class ScanResponse(BaseModel):
-    invoice_number: Optional[str] = None
-    invoice_date: Optional[str] = None
-    rawItems: List[InvoiceItem]
-
-class TextGenerationRequest(BaseModel):
-    prompt: str
-
-class StructuredRequest(BaseModel):
-    prompt: str
-    systemInstruction: Optional[str] = None
-
-class SpeechGenerationRequest(BaseModel):
-    prompt: str
-    voice_name: Optional[str] = "Puck"
-
-# ── AI Invoice Extraction Prompt ───────────────────────────────────────────
 PROMPT_OCR = """
 You are an expert accountant parsing a retail shop purchase tax invoice.
 Scan the uploaded image of the tax invoice.
@@ -155,388 +71,305 @@ Please extract each item with:
 Return a JSON object with keys "invoice_number", "invoice_date", and "rawItems". Do not include markdown code block explanations outside the JSON.
 """
 
-# ── Helper Utilities ───────────────────────────────────────────────────────
-def strip_json_fences(raw_text: str) -> str:
-    """Removes markdown ```json fences from raw AI output string."""
-    cleaned = raw_text.strip()
-    if "```json" in cleaned:
-        cleaned = cleaned.split("```json")[1].split("```")[0].strip()
-    elif "```" in cleaned:
-        cleaned = cleaned.split("```")[1].split("```")[0].strip()
-    return cleaned
+_ITEM_NUMERIC_DEFAULTS: dict[str, int | float] = {
+    "mrp": 0.0,
+    "invoice_cases": 1,
+    "packs_per_case": 1,
+    "buy_price_per_piece": 0.0,
+    "net_amount": 0.0,
+    "cst_discount": 0.0,
+    "taxable_value": 0.0,
+    "gst_percent": 5.0,
+    "offer_secondary_received": 0,
+}
 
-def compress_image(image_bytes: bytes) -> bytes:
-    """Resizes and compresses uploaded invoice image for faster AI API transfer."""
-    if len(image_bytes) < 150 * 1024:
-        logger.info("Image size < 150KB. Skipping compression.")
-        return image_bytes
-        
-    try:
-        img = Image.open(io.BytesIO(image_bytes))
-        
-        # Auto-rotate image based on mobile camera EXIF orientation data
-        try:
-            img = ImageOps.exif_transpose(img)
-            logger.info("Rotated image based on EXIF metadata.")
-        except Exception as rot_err:
-            logger.warning(f"EXIF rotation skipped: {rot_err}")
-        
-        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
-            img = img.convert('RGB')
-            
-        max_size = (1536, 1536)
-        img.thumbnail(max_size, Image.Resampling.LANCZOS)
-        
-        out_io = io.BytesIO()
-        img.save(out_io, format="JPEG", quality=92)
-        compressed = out_io.getvalue()
-        logger.info(f"Compressed image from {len(image_bytes)} to {len(compressed)} bytes.")
-        return compressed
-    except Exception as e:
-        logger.error(f"Failed to compress image: {e}")
-        return image_bytes
 
-async def execute_gemini_request(
-    parts: List[Dict[str, Any]], 
-    json_mode: bool = False,
-    system_instruction: Optional[str] = None,
-    models: Optional[List[str]] = None
-) -> str:
-    """
-    Executes a Gemini API request with automatic multi-model fallback retry.
-    Iterates through FALLBACK_MODELS until a 200 OK response is received.
-    """
-    if not API_KEY:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY environment variable is not configured.")
+class InvoiceItem(BaseModel):
+    name: str
+    mrp: float = 0.0
+    batch_number: Optional[str] = None
+    expiry_date: Optional[str] = None
+    invoice_cases: int = 1
+    packs_per_case: int = 1
+    buy_price_per_piece: float = 0.0
+    net_amount: float = 0.0
+    cst_discount: float = 0.0
+    taxable_value: float = 0.0
+    gst_percent: float = 5.0
+    offer_secondary_received: int = 0
 
-    generation_config: Dict[str, Any] = {}
-    if json_mode:
-        generation_config["responseMimeType"] = "application/json"
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_numerics(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        cleaned = dict(data)
+        for field_name, default_val in _ITEM_NUMERIC_DEFAULTS.items():
+            if cleaned.get(field_name) is None:
+                cleaned[field_name] = default_val
+        return cleaned
 
-    payload: Dict[str, Any] = {
-        "contents": [{"parts": parts}],
-        "generationConfig": generation_config
-    }
 
-    if system_instruction:
-        payload["systemInstruction"] = {
-            "parts": [{"text": system_instruction}]
-        }
+class ScanResponse(BaseModel):
+    invoice_number: Optional[str] = None
+    invoice_date: Optional[str] = None
+    rawItems: list[InvoiceItem]
 
-    headers = {"Content-Type": "application/json"}
-    last_error: Optional[str] = None
 
-    for model_name in (models or FALLBACK_MODELS):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-        logger.info(f"Attempting Gemini API request with model: {model_name}...")
+class TextGenerationRequest(BaseModel):
+    prompt: str
 
-        model_gen_config = dict(generation_config)
-        if "2.5-flash" in model_name:
-            model_gen_config["thinkingConfig"] = {"thinkingBudget": 256}
-        model_payload = dict(payload)
-        model_payload["generationConfig"] = model_gen_config
 
-        try:
-            res = await asyncio.to_thread(requests.post, url, json=model_payload, headers=headers, timeout=25)
-            if res.status_code == 200:
-                res_data = res.json()
-                text = res_data['candidates'][0]['content']['parts'][0]['text'].strip()
-                logger.info(f"Successfully received response from model: {model_name}")
-                return text
-            else:
-                logger.warning(f"Model {model_name} failed with status {res.status_code}: {res.text[:200]}")
-                last_error = f"HTTP {res.status_code}: {res.text[:200]}"
-        except Exception as exc:
-            logger.error(f"Network error calling Gemini model {model_name}: {exc}")
-            last_error = str(exc)
+class StructuredRequest(BaseModel):
+    prompt: str
+    systemInstruction: Optional[str] = None
 
-    raise HTTPException(
-        status_code=500,
-        detail=f"All Gemini models exhausted. Last error: {last_error}"
+
+class SpeechGenerationRequest(BaseModel):
+    prompt: str
+    voice_name: Optional[str] = "Puck"
+
+
+def _create_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        limits=httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=30.0,
+        ),
+        timeout=httpx.Timeout(connect=10.0, read=45.0, write=15.0, pool=10.0),
+        headers={"Content-Type": "application/json"},
     )
 
-def audit_and_fix_financial_calculations(items_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Audits extracted invoice items and auto-corrects:
-    1. Swapped/misread invoice_cases using net_amount / (buy_price_per_piece * packs_per_case).
-    2. Discount vs taxable_value consistency (taxable_value = net_amount - cst_discount).
-    """
-    for item in items_list:
-        if not isinstance(item, dict):
-            continue
 
-        net_amt = float(item.get("net_amount", 0) or 0)
-        cst_disc = float(item.get("cst_discount", 0) or 0)
-        taxable = float(item.get("taxable_value", 0) or 0)
-        buy_price = float(item.get("buy_price_per_piece", 0) or 0)
-        packs_per_case = int(item.get("packs_per_case", 0) or 0)
-        cases = int(item.get("invoice_cases", 0) or 0)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage the shared ``httpx.AsyncClient`` and ``GeminiClient`` lifecycle."""
+    http_client = _create_http_client()
+    gemini_client = GeminiClient(http_client=http_client)
+    app.state.http_client = http_client
+    app.state.gemini_client = gemini_client
+    if not gemini_client.api_keys:
+        logger.warning(
+            "GEMINI_API_KEY / GEMINI_API_KEYS not configured; AI calls will use fallbacks or fail."
+        )
+    try:
+        yield
+    finally:
+        await gemini_client.aclose()
+        if not http_client.is_closed:
+            await http_client.aclose()
 
-        # 1. Verify invoice_cases mathematically against net_amount
-        if net_amt > 0 and buy_price > 0 and packs_per_case > 0:
-            per_case_cost = buy_price * packs_per_case
-            expected_cases = round(net_amt / per_case_cost)
-            if expected_cases >= 1 and expected_cases != cases:
-                expected_net = expected_cases * per_case_cost
-                tolerance = max(2.0, net_amt * 0.01)
-                if abs(net_amt - expected_net) <= tolerance:
-                    logger.warning(
-                        f"Cases Audit Corrected for '{item.get('name')}': "
-                        f"was {cases}, corrected to {expected_cases} "
-                        f"(net={net_amt}, per_case={per_case_cost:.2f})"
-                    )
-                    item["invoice_cases"] = expected_cases
 
-        # 2. If taxable > net_amount, AI read wrong column — apply auto-correction
-        if net_amt > 0 and taxable > net_amt:
-            corrected = round(max(0.0, net_amt - cst_disc), 2)
-            logger.warning(
-                f"Financial Audit Corrected taxable_value for '{item.get('name')}': "
-                f"was {taxable}, corrected to {corrected} (net={net_amt}, disc={cst_disc})"
+app = FastAPI(
+    title="FMCG Invoice OCR & AI Text Service",
+    version="2.1.0",
+    description="High-performance microservice for invoice OCR, digital PDF extraction, Hinglish AI copilot, and TTS audio.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _get_internal_secret() -> Optional[str]:
+    return (
+        os.environ.get("WA_INTERNAL_SECRET")
+        or os.environ.get("INTERNAL_SECRET")
+        or os.environ.get("OCR_INTERNAL_SECRET")
+    )
+
+
+def verify_internal_secret(x_internal_secret: Optional[str] = Header(None)) -> None:
+    """Enforce ``X-Internal-Secret`` authorization between backend and OCR service."""
+    configured = _get_internal_secret()
+    if configured:
+        if not x_internal_secret or x_internal_secret.strip() != configured.strip():
+            logger.warning("Unauthorized access attempt: invalid or missing X-Internal-Secret")
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: Invalid or missing X-Internal-Secret",
             )
-            item["taxable_value"] = corrected
-            taxable = corrected
 
-        # 3. Keep cst_discount and taxable_value in sync
-        if net_amt > 0 and cst_disc > 0 and abs(taxable - net_amt) < 0.01:
-            corrected = round(max(0.0, net_amt - cst_disc), 2)
-            logger.warning(
-                f"Discount Sync Corrected taxable_value for '{item.get('name')}': "
-                f"was {taxable}, corrected to {corrected} (net={net_amt}, disc={cst_disc})"
+
+def get_gemini_client(request: Request) -> GeminiClient:
+    """Retrieve the app-scoped ``GeminiClient``, lazily initializing if lifespan was skipped."""
+    client = getattr(request.app.state, "gemini_client", None)
+    if client is None:
+        client = GeminiClient()
+        request.app.state.gemini_client = client
+    return client
+
+
+def _normalize_scan_payload(parsed_data: Any) -> dict[str, Any]:
+    if isinstance(parsed_data, list):
+        return {"rawItems": audit_and_fix_financial_calculations(parsed_data)}
+    if isinstance(parsed_data, dict):
+        if "rawItems" in parsed_data:
+            raw_items = parsed_data.get("rawItems")
+            parsed_data["rawItems"] = audit_and_fix_financial_calculations(
+                raw_items if isinstance(raw_items, list) else []
             )
-            item["taxable_value"] = corrected
-        elif net_amt > 0 and 0 < taxable < net_amt and cst_disc == 0:
-            inferred_disc = round(net_amt - taxable, 2)
-            if inferred_disc >= 0.05:
-                logger.warning(
-                    f"Discount Audit Inferred cst_discount for '{item.get('name')}': "
-                    f"{inferred_disc} (net={net_amt}, taxable={taxable})"
-                )
-                item["cst_discount"] = inferred_disc
+            return parsed_data
+        for val in parsed_data.values():
+            if isinstance(val, list):
+                return {
+                    "invoice_number": parsed_data.get("invoice_number"),
+                    "invoice_date": parsed_data.get("invoice_date"),
+                    "rawItems": audit_and_fix_financial_calculations(val),
+                }
+        return {
+            "invoice_number": parsed_data.get("invoice_number"),
+            "invoice_date": parsed_data.get("invoice_date"),
+            "rawItems": [],
+        }
+    return {"rawItems": []}
 
-    return items_list
 
-# ── Endpoints ──────────────────────────────────────────────────────────────
 @app.api_route("/health", methods=["GET", "HEAD"])
-def health_check():
-    """Health check endpoint for Render container readiness monitoring."""
+def health_check(request: Request) -> dict[str, Any]:
+    """Health check endpoint exposing service readiness, cache telemetry, and cooldowns."""
+    client = get_gemini_client(request)
+    stats = client.stats()
     return {
         "status": "UP",
         "service": "FMCG OCR Service",
-        "api_configured": API_KEY is not None,
-        "models_count": len(FALLBACK_MODELS)
+        "api_configured": stats["api_configured"],
+        "api_keys_count": stats["api_keys_count"],
+        "models_count": len(FALLBACK_MODELS),
+        "cache": {
+            "content": stats["content_cache"],
+            "speech": stats["speech_cache"],
+        },
+        "cooldowns": stats["cooldowns"],
     }
 
-@app.post("/ocr/scan-invoice", response_model=ScanResponse, dependencies=[Depends(verify_internal_secret)])
-async def scan_invoice(file: UploadFile = File(...)):
-    """
-    Uploads and parses a purchase tax invoice image or PDF using Gemini Multimodal OCR.
-    Extracts invoice header number and structured item rows.
-    """
+
+@app.post(
+    "/ocr/scan-invoice",
+    response_model=ScanResponse,
+    dependencies=[Depends(verify_internal_secret)],
+)
+async def scan_invoice(
+    request: Request,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Parse a purchase tax invoice PDF or image into structured line items."""
+    client = get_gemini_client(request)
     try:
         contents = await file.read()
-        logger.info(f"Received file: {file.filename}, raw size: {len(contents)} bytes")
-        
-        # Determine MIME type
-        content_type = file.content_type
-        if not content_type:
-            ext = os.path.splitext(file.filename or '')[1].lower()
-            content_type = 'application/pdf' if ext == '.pdf' else 'image/jpeg'
+        if not contents:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-        if content_type == 'application/pdf':
-            mime_type = 'application/pdf'
-            base64_data = base64.b64encode(contents).decode('utf-8')
-            logger.info("Processing PDF file...")
+        logger.info("Received file: %s, raw size: %d bytes", file.filename, len(contents))
+        raw_ct = (file.content_type or "").split(";")[0].strip().lower()
+        if not raw_ct:
+            ext = os.path.splitext(file.filename or "")[1].lower()
+            raw_ct = "application/pdf" if ext == ".pdf" else "image/jpeg"
+
+        if raw_ct == "application/pdf":
+            digital_text = extract_digital_pdf_text(contents)
+            if digital_text:
+                parts: list[dict[str, Any]] = [
+                    {
+                        "text": (
+                            f"{PROMPT_OCR}\n\n"
+                            "NOTE: The invoice text below was extracted directly from a digital PDF.\n"
+                            f"DIGITAL INVOICE TEXT:\n{digital_text}"
+                        )
+                    }
+                ]
+            else:
+                pdf_b64 = base64.b64encode(contents).decode("ascii")
+                parts = [
+                    {"text": PROMPT_OCR},
+                    {"inlineData": {"mime_type": "application/pdf", "data": pdf_b64}},
+                ]
         else:
-            mime_type = 'image/jpeg'
-            processed = compress_image(contents)
-            base64_data = base64.b64encode(processed).decode('utf-8')
-            logger.info(f"Processing compressed image ({len(processed)} bytes)...")
+            mime_type, image_b64 = compress_invoice_image(contents)
+            parts = [
+                {"text": PROMPT_OCR},
+                {"inlineData": {"mime_type": mime_type, "data": image_b64}},
+            ]
 
-        parts = [
-            {"text": PROMPT_OCR},
-            {
-                "inlineData": {
-                    "mime_type": mime_type,
-                    "data": base64_data
-                }
-            }
-        ]
-
-        raw_ai_output = await execute_gemini_request(parts, json_mode=True, models=OCR_MODELS)
+        raw_ai_output = await client.generate_content(
+            parts,
+            json_mode=True,
+            models=OCR_MODELS,
+        )
         cleaned_json_str = strip_json_fences(raw_ai_output)
         parsed_data = json.loads(cleaned_json_str)
-
-        # Format output to match ScanResponse schema
-        if isinstance(parsed_data, list):
-            return {"rawItems": audit_and_fix_financial_calculations(parsed_data)}
-        elif isinstance(parsed_data, dict):
-            if "rawItems" in parsed_data:
-                parsed_data["rawItems"] = audit_and_fix_financial_calculations(parsed_data.get("rawItems", []))
-                return parsed_data
-            
-            # If AI wrapped items under another key, find list
-            for key, val in parsed_data.items():
-                if isinstance(val, list):
-                    parsed_data[key] = audit_and_fix_financial_calculations(val)
-                    return {"rawItems": parsed_data[key]}
-            return {"rawItems": []}
-        else:
-            return {"rawItems": []}
-
+        return _normalize_scan_payload(parsed_data)
     except json.JSONDecodeError as jde:
-        logger.error(f"JSON Parse Error: {jde}")
+        logger.error("JSON Parse Error: %s", jde)
         raise HTTPException(
             status_code=500,
-            detail=f"AI returned invalid JSON format: {str(jde)}"
-        )
+            detail=f"AI returned invalid JSON format: {jde}",
+        ) from jde
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Unhandled error in invoice scanning: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"OCR processing failed: {str(e)}")
+    except Exception as exc:
+        logger.error("Unhandled error in invoice scanning: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"OCR processing failed: {exc}",
+        ) from exc
+
 
 @app.post("/ocr/generate-text", dependencies=[Depends(verify_internal_secret)])
-async def generate_text(req: TextGenerationRequest):
-    """Generates free-form AI text or copilot recommendations."""
-    parts = [{"text": req.prompt}]
-    text = await execute_gemini_request(parts, json_mode=False, models=TEXT_MODELS)
+async def generate_text(
+    req: TextGenerationRequest,
+    request: Request,
+) -> dict[str, str]:
+    """Generate free-form AI text or business copilot insights."""
+    client = get_gemini_client(request)
+    text = await client.generate_content(
+        [{"text": req.prompt}],
+        json_mode=False,
+        models=TEXT_MODELS,
+    )
     return {"text": text}
 
+
 @app.post("/ocr/parse-structured", dependencies=[Depends(verify_internal_secret)])
-async def parse_structured(req: StructuredRequest):
-    """Generates structured JSON data based on prompt instructions."""
-    parts = [{"text": req.prompt}]
-    response_text = await execute_gemini_request(
-        parts, 
-        json_mode=True, 
+async def parse_structured(
+    req: StructuredRequest,
+    request: Request,
+) -> Any:
+    """Generate structured JSON data (with fast O(k) voice intent routing when applicable)."""
+    client = get_gemini_client(request)
+    response_text = await client.generate_content(
+        [{"text": req.prompt}],
+        json_mode=True,
         system_instruction=req.systemInstruction,
-        models=TEXT_MODELS
+        models=TEXT_MODELS,
     )
-    
     cleaned = strip_json_fences(response_text)
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
         return {"rawText": response_text}
 
-def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1, bits_per_sample: int = 16) -> bytes:
-    """
-    Wraps raw PCM audio in a standard 44-byte RIFF/WAVE header for universal browser audio playback.
-    """
-    byte_rate = sample_rate * channels * (bits_per_sample // 8)
-    block_align = channels * (bits_per_sample // 8)
-    subchunk2_size = len(pcm_bytes)
-    chunk_size = 36 + subchunk2_size
-    header = struct.pack(
-        '<4sI4s4sIHHIIHH4sI',
-        b'RIFF', chunk_size, b'WAVE',
-        b'fmt ', 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample,
-        b'data', subchunk2_size
-    )
-    return header + pcm_bytes
 
 @app.post("/ocr/generate-speech", dependencies=[Depends(verify_internal_secret)])
-async def generate_speech(req: SpeechGenerationRequest):
-    """
-    Generates high-definition neural voice audio via Gemini 2.5 Flash TTS.
-    Returns standard audio/wav base64 data URL for direct browser playback.
-    """
-    voice_name = req.voice_name or "Puck"
-    female_voices = {
-        "kore", "aoede", "leda", "zephyr", "callirrhoe",
-        "despina", "erinome", "achernar", "autonoe", "laomedeia",
-    }
-    is_female_voice = voice_name.strip().lower() in female_voices
-    models_to_try = [
-        "gemini-2.5-flash-preview-tts",
-        "gemini-3.8-flash-tts",
-        "gemini-3.1-flash-tts-preview",
-        "gemini-3.8-flash-lite-tts",
-    ]
-    spoken_prompt = re.sub(r"\bLari\s*Traders\b", "Laari Traders", req.prompt, flags=re.IGNORECASE)
-    spoken_prompt = re.sub(r"\bLari\b", "Laari", spoken_prompt, flags=re.IGNORECASE)
-    spoken_prompt = re.sub(r"\budha+r\b", "udhaar", spoken_prompt, flags=re.IGNORECASE)
-    spoken_prompt = re.sub(r"\bbakaya\b", "bakaaya", spoken_prompt, flags=re.IGNORECASE)
-    spoken_prompt = re.sub(r"\bbikri\b", "bikree", spoken_prompt, flags=re.IGNORECASE)
+async def generate_speech(
+    req: SpeechGenerationRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Generate Hinglish-normalized neural voice audio (MP3/WAV base64 data URL)."""
+    client = get_gemini_client(request)
+    return await client.generate_speech(
+        req.prompt,
+        voice_name=req.voice_name or "Puck",
+    )
 
-    last_error = None
-
-    # Primary: Gemini Native Neural TTS (pass ONLY spoken_prompt so no extra instruction text is read aloud)
-    payload = {
-        "contents": [{"parts": [{"text": spoken_prompt}]}],
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {
-                        "voiceName": voice_name
-                    }
-                }
-            }
-        }
-    }
-
-    headers = {"Content-Type": "application/json"}
-
-    if API_KEY:
-        for model_name in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={API_KEY}"
-            logger.info(f"Attempting Gemini TTS generation with model {model_name} (Voice: {voice_name})...")
-            try:
-                res = await asyncio.to_thread(requests.post, url, json=payload, headers=headers, timeout=45)
-                if res.status_code == 200:
-                    res_data = res.json()
-                    cand = res_data.get('candidates', [{}])[0]
-                    part = cand.get('content', {}).get('parts', [{}])[0]
-                    inline_data = part.get('inlineData')
-                    if inline_data and 'data' in inline_data:
-                        raw_pcm_b64 = inline_data['data']
-                        pcm_bytes = base64.b64decode(raw_pcm_b64)
-                        wav_bytes = pcm_to_wav(pcm_bytes, sample_rate=24000, channels=1, bits_per_sample=16)
-                        wav_b64 = base64.b64encode(wav_bytes).decode('utf-8')
-                        logger.info(f"Generated {len(wav_bytes)} bytes WAV audio successfully via {model_name} ({voice_name}).")
-                        return {
-                            "success": True,
-                            "audioBase64": f"data:audio/wav;base64,{wav_b64}",
-                            "voice": voice_name,
-                            "format": "wav"
-                        }
-                else:
-                    logger.warning(f"TTS Model {model_name} failed ({res.status_code}): {res.text[:200]}")
-                    last_error = f"HTTP {res.status_code}: {res.text[:200]}"
-            except Exception as exc:
-                logger.error(f"Error during Gemini TTS with {model_name}: {exc}")
-                last_error = str(exc)
-    else:
-        last_error = "GEMINI_API_KEY not configured"
-
-    # Fallback: Microsoft Edge Neural TTS if all Gemini TTS models fail/rate-limit
-    try:
-        import edge_tts
-        edge_voice = "en-IN-NeerjaExpressiveNeural" if is_female_voice else "hi-IN-MadhurNeural"
-        logger.info(f"Falling back to edge-tts ({edge_voice})...")
-        communicate = edge_tts.Communicate(spoken_prompt, edge_voice)
-        audio_chunks = []
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_chunks.append(chunk["data"])
-        mp3_bytes = b"".join(audio_chunks)
-        if mp3_bytes:
-            mp3_b64 = base64.b64encode(mp3_bytes).decode("utf-8")
-            logger.info(f"Generated {len(mp3_bytes)} bytes MP3 audio via edge-tts fallback ({edge_voice}).")
-            return {
-                "success": True,
-                "audioBase64": f"data:audio/mpeg;base64,{mp3_b64}",
-                "voice": edge_voice,
-                "format": "mp3"
-            }
-    except Exception as edge_err:
-        logger.error(f"edge-tts fallback failed: {edge_err}")
-        last_error = f"{last_error}; edge-tts: {edge_err}"
-
-    raise HTTPException(status_code=500, detail=f"TTS generation failed. Last error: {last_error}")
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8087)
