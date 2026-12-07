@@ -180,18 +180,19 @@ def test_model_cooldown_tracker_cooldown_and_recovery(
 # ── 3. Speech Normalizer & Voice Intent Router Tests ────────────────────────
 
 def test_normalize_hinglish_for_speech() -> None:
-    raw = "Good morning Mahmood bhaiya! **Lari Traders** ki kal ki bikri ₹14,500 aur Rs. 500 udhar bakaya GST/MRP PDF."
+    raw = "Good morning Mahmood bhaiya! **Lari Traders** ki kal ki bikri ₹14,500 aur Rs. 500 udhar bakaya GST/MRP PDF — 12/06/2026."
     normalized = normalize_hinglish_for_speech(raw)
 
     assert "Good morning," in normalized
-    assert "Laari Traders" in normalized
-    assert "bikree" in normalized
-    assert "14,500 rupaye" in normalized
-    assert "500 rupaye" in normalized
-    assert "udhaar" in normalized
+    assert "भैया" in normalized
+    assert "लारी ट्रेडर्स" in normalized
+    assert "बिक्री" in normalized
+    assert "14,500 रुपये" in normalized
+    assert "500 रुपये" in normalized
+    assert "उधार" in normalized
     assert "बकाया" in normalized
-    assert "G S T aur M R P" in normalized
-    assert "P D F" in normalized
+    assert "GST और MRP" in normalized
+    assert "12/06/2026" in normalized
     assert "**" not in normalized
 
 
@@ -527,10 +528,17 @@ def test_generate_speech_edge_tts_fallback(monkeypatch: pytest.MonkeyPatch) -> N
         return httpx.Response(503, text="overloaded")
 
     class _FakeCommunicate:
-        def __init__(self, text: str, voice: str, rate: str = "+0%") -> None:
-            assert "Laari Traders" in text
+        def __init__(
+            self,
+            text: str,
+            voice: str,
+            rate: str = "+0%",
+            pitch: str = "+0Hz",
+        ) -> None:
+            assert "लारी ट्रेडर्स" in text
             assert voice == "hi-IN-SwaraNeural"
-            assert rate == "+4%"
+            assert rate == "+0%"
+            assert pitch == "-2Hz"
 
         async def stream(self):
             yield {"type": "audio", "data": b"EDGE-MP3-BYTES"}

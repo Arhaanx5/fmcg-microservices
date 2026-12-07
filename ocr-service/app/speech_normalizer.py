@@ -7,52 +7,51 @@ from typing import Any
 
 # ── Speech Normalization (Single-pass O(n), zero per-call regex compile) ─────
 
-_ACRONYM_MAP: dict[str, str] = {
-    "GST": "G S T",
-    "MRP": "M R P",
-    "COD": "C O D",
-    "UAT": "U A T",
-    "PDF": "P D F",
+_HINGLISH_DEVANAGARI_MAP: dict[str, str] = {
+    "udhar": "उधार",
+    "udhaar": "उधार",
+    "bakaya": "बकाया",
+    "bakaaya": "बकाया",
+    "bikri": "बिक्री",
+    "bikree": "बिक्री",
+    "rupaye": "रुपये",
+    "rupees": "रुपये",
+    "dukan": "दुकान",
+    "dukaan": "दुकान",
+    "maal": "माल",
+    "mahine": "महीने",
+    "subah": "सुबह",
+    "bhai": "भाई",
+    "bhaiya": "भैया",
 }
 
-
-def _preserve_initial_case(source: str, replacement: str) -> str:
-    if source and source[0].isupper():
-        return replacement[0].upper() + replacement[1:]
-    return replacement
-
-
 # Single-pass master pattern covering greetings, currency, Hinglish phonetics,
-# uppercase business acronyms, stray markdown markers, and extra horizontal spaces.
+# acronym slashes, dashes, stray markdown markers, and extra horizontal spaces.
 _MASTER_SPEECH_RE: re.Pattern[str] = re.compile(
     r"(?:"
     # 1. Gentle pause comma after greeting when followed by words without punctuation
     r"(?<![\w])(?P<greeting>(?i:Good\s+(?:morning|afternoon|evening)|Namaste|Namaskar|Suprabhat|Assalam\s+(?:o\s+)?(?:alaikum|walekum)|Hello))(?=\s+(?![,!.?:;\u2014-])\w)"
     r"|"
     # 2. Indian currency amounts: ₹14,500 / Rs. 500 / INR 1,200 (avoid duplicating existing rupaye)
-    r"(?P<currency>(?:₹|\b(?i:Rs\.?|INR))\s*(?P<amount>\d[\d,]*(?:\.\d+)?)(?:\s*/-)?)(?!\s*(?i:rupaye|rupees))"
+    r"(?P<currency>(?:₹|\b(?i:Rs\.?|INR))\s*(?P<amount>\d[\d,]*(?:\.\d+)?)(?:\s*/-)?)(?:\s*(?i:rupaye|rupees))?"
     r"|"
-    # 3. Brand and phonetic Hinglish expansions
+    # 3. Brand and phonetic Hindi/Hinglish normalization (single tone for Swara & Gemini)
     r"\b(?P<lari_traders>(?i:Lari\s+Traders))\b"
     r"|"
     r"\b(?P<lari>(?i:Lari))\b"
     r"|"
-    r"\b(?P<udhar>(?i:udha+r))\b"
+    r"\b(?P<hinglish>(?i:udha+r|baka+ya|bikr(?:i|ee)|rupaye|rupees|duka+n|maal|mahine|subah|bhai(?:ya)?))\b"
     r"|"
-    r"\b(?P<bakaya>(?i:bakaya))\b"
-    r"|"
-    r"\b(?P<bikri>(?i:bikri))\b"
-    r"|"
-    # 4. Uppercase acronyms spaced out for clear Indian pronunciation
-    r"\b(?P<acronym>GST|MRP|COD|UAT|PDF)\b"
-    r"|"
-    # 5. Word/acronym separators like MRP/GST -> " aur " (preserves dates 12/06/2026)
+    # 4. Word/acronym separators like MRP/GST -> " और " (preserves dates 12/06/2026)
     r"(?P<slash>(?<=[A-Za-z])/(?=[A-Za-z]))"
+    r"|"
+    # 5. Em-dash / double-hyphen pauses -> natural comma pause
+    r"(?P<dash>\s*(?:\u2014|--)\s*)"
     r"|"
     # 6. Stray markdown characters that TTS engines may read literally
     r"(?P<markdown>[*_`#]+)"
     r"|"
-    # 6. Repeated horizontal whitespace
+    # 7. Repeated horizontal whitespace
     r"(?P<spaces>[ \t]{2,})"
     r")"
 )
@@ -63,21 +62,17 @@ def _speech_replace(match: re.Match[str]) -> str:
     if group == "greeting":
         return f"{match.group('greeting')},"
     if group == "currency":
-        return f"{match.group('amount')} rupaye"
+        return f"{match.group('amount')} रुपये"
     if group == "lari_traders":
-        return "Laari Traders"
+        return "लारी ट्रेडर्स"
     if group == "lari":
-        return "Laari"
-    if group == "udhar":
-        return _preserve_initial_case(match.group("udhar"), "udhaar")
-    if group == "bakaya":
-        return "बकाया"
-    if group == "bikri":
-        return _preserve_initial_case(match.group("bikri"), "bikree")
-    if group == "acronym":
-        return _ACRONYM_MAP[match.group("acronym")]
+        return "लारी"
+    if group == "hinglish":
+        return _HINGLISH_DEVANAGARI_MAP[match.group("hinglish").lower()]
     if group == "slash":
-        return " aur "
+        return " और "
+    if group == "dash":
+        return ", "
     if group == "markdown":
         return ""
     if group == "spaces":
@@ -88,10 +83,11 @@ def _speech_replace(match: re.Match[str]) -> str:
 def normalize_hinglish_for_speech(text: str) -> str:
     """Normalize Hinglish text in O(n) single pass for natural Indian TTS playback.
 
-    - Formats ``₹14,500`` / ``Rs. 500`` / ``INR 500`` as ``14,500 rupaye``.
-    - Expands ``Lari Traders`` -> ``Laari Traders``, ``udhar`` -> ``udhaar``,
-      ``bakaya`` -> ``bakaaya``, ``bikri`` -> ``bikree``.
-    - Spaces out ``GST``, ``MRP``, ``COD``, ``UAT``, ``PDF`` cleanly.
+    - Formats ``₹14,500`` / ``Rs. 500`` / ``INR 500`` as ``14,500 रुपये``.
+    - Converts Roman Hindi problem-words (``Lari Traders``, ``udhar``, ``bakaya``,
+      ``bikri``, ``dukan``, ``bhai``) to Devanagari so both ``hi-IN-SwaraNeural``
+      and Gemini TTS maintain one natural Indian voice cadence.
+    - Expands letter slashes like ``MRP/GST`` to ``MRP और GST`` (preserving dates).
     - Adds a gentle comma pause after greetings without injecting prompt instructions.
     """
     if not text:

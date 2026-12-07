@@ -63,7 +63,8 @@ FEMALE_VOICES: frozenset[str] = frozenset({
     "laomedeia",
 })
 
-_EDGE_TTS_RATE: str = "+4%"
+_EDGE_TTS_RATE: str = "+0%"
+_EDGE_TTS_PITCH: str = "-2Hz"
 _FALLBACK_SPEECH_CACHE_TTL_SECONDS: float = 300.0
 _MIME_RATE_RE: re.Pattern[str] = re.compile(r"rate=(\d+)", re.IGNORECASE)
 
@@ -529,14 +530,16 @@ class GeminiClient:
                 else "hi-IN-MadhurNeural"
             )
             logger.info(
-                "Falling back to edge-tts (%s, rate=%s)...",
+                "Falling back to edge-tts (%s, rate=%s, pitch=%s)...",
                 edge_voice,
                 _EDGE_TTS_RATE,
+                _EDGE_TTS_PITCH,
             )
             communicate = edge_tts.Communicate(
                 spoken_prompt,
                 edge_voice,
                 rate=_EDGE_TTS_RATE,
+                pitch=_EDGE_TTS_PITCH,
             )
             audio_chunks: list[bytes] = []
             async for chunk in communicate.stream():
