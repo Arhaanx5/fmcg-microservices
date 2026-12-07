@@ -250,6 +250,27 @@ def health_check(request: Request) -> dict[str, Any]:
     }
 
 
+_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
+async def _read_bounded_upload(file: UploadFile) -> bytes:
+    """Reads uploaded bytes incrementally while enforcing a 20MB safety cap."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Uploaded file exceeds 20MB limit",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post(
     "/ocr/scan-invoice",
     response_model=ScanResponse,
@@ -262,9 +283,13 @@ async def scan_invoice(
     """Parse a purchase tax invoice PDF or image into structured line items."""
     client = get_gemini_client(request)
     try:
-        contents = await file.read()
+        contents = await _read_bounded_upload(file)
         if not contents:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        # Hash raw uploaded bytes once to avoid duplicating multi-MB base64 strings for caching
+        from app.cache import sha256_key
+        raw_cache_key = sha256_key("ocr", contents)
 
         logger.info("Received file: %s, raw size: %d bytes", file.filename, len(contents))
         raw_ct = (file.content_type or "").split(";")[0].strip().lower()
@@ -273,7 +298,7 @@ async def scan_invoice(
             raw_ct = "application/pdf" if ext == ".pdf" else "image/jpeg"
 
         if raw_ct == "application/pdf":
-            digital_text = extract_digital_pdf_text(contents)
+            digital_text = await asyncio.to_thread(extract_digital_pdf_text, contents)
             if digital_text:
                 parts: list[dict[str, Any]] = [
                     {
@@ -291,7 +316,7 @@ async def scan_invoice(
                     {"inlineData": {"mime_type": "application/pdf", "data": pdf_b64}},
                 ]
         else:
-            mime_type, image_b64 = compress_invoice_image(contents)
+            mime_type, image_b64 = await asyncio.to_thread(compress_invoice_image, contents)
             parts = [
                 {"text": PROMPT_OCR},
                 {"inlineData": {"mime_type": mime_type, "data": image_b64}},
@@ -301,6 +326,7 @@ async def scan_invoice(
             parts,
             json_mode=True,
             models=OCR_MODELS,
+            cache_key=raw_cache_key,
         )
         cleaned_json_str = strip_json_fences(raw_ai_output)
         parsed_data = json.loads(cleaned_json_str)

@@ -72,7 +72,7 @@ def extract_digital_pdf_text(
                 text = (reader.pages[idx].extract_text() or "").strip()
                 if text:
                     page_texts.append(text)
-                    non_ws_count += sum(len(token) for token in text.split())
+                    non_ws_count += sum(1 for ch in text if not ch.isspace())
 
             if non_ws_count >= _MIN_DIGITAL_PDF_NON_WS_CHARS:
                 combined = "\n".join(page_texts)

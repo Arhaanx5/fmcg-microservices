@@ -107,14 +107,41 @@ const stats = {
 const SEND_INTERVAL_MS = 1800;    // 1.8s between sends (avoid WhatsApp ban)
 const MAX_RETRIES = 3;
 const RETRY_DELAYS = [5000, 15000, 45000];
+const MAX_QUEUE_SIZE = 5000;
+const MAX_DEAD_LETTER_SIZE = 500;
+const PDF_SCRIPT_RE = /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi;
+const PDF_IFRAME_RE = /<iframe[^>]*>.*?<\/iframe>/gi;
+const PDF_EVENT_HANDLER_RE = /\bon\w+\s*=/gi;
 
 class MessageQueue {
     constructor() {
         this.queue = [];
         this.deadLetter = [];
+        this.urgentCount = 0;
+        this.normalCount = 0;
         this.processing = false;
         this.processorTimer = null;
+        this._saveTimer = null;
+        this._saving = false;
+        this._saveDirty = false;
         this.load();
+    }
+
+    _recomputeCounts() {
+        let urgent = 0;
+        let normal = 0;
+        for (const item of this.queue) {
+            if (item.priority === 'urgent') urgent++;
+            else normal++;
+        }
+        this.urgentCount = urgent;
+        this.normalCount = normal;
+    }
+
+    _trimDeadLetter() {
+        if (this.deadLetter.length > MAX_DEAD_LETTER_SIZE) {
+            this.deadLetter = this.deadLetter.slice(this.deadLetter.length - MAX_DEAD_LETTER_SIZE);
+        }
     }
 
     load() {
@@ -127,24 +154,48 @@ class MessageQueue {
             if (fs.existsSync(DEAD_LETTER_FILE)) {
                 const data = JSON.parse(fs.readFileSync(DEAD_LETTER_FILE, 'utf8'));
                 this.deadLetter = Array.isArray(data) ? data : [];
+                this._trimDeadLetter();
             }
         } catch (err) {
             log('WARN', 'QUEUE', 'Failed to load queue from disk', { err: err.message });
             this.queue = [];
         }
+        this._recomputeCounts();
     }
 
     save() {
+        // Coalesce rapid mutations into a single non-blocking disk write
+        this._saveDirty = true;
+        if (this._saveTimer || this._saving) return;
+        this._saveTimer = setTimeout(() => {
+            this._saveTimer = null;
+            void this._flushSave();
+        }, 50);
+    }
+
+    async _flushSave() {
+        if (this._saving || !this._saveDirty) return;
+        this._saving = true;
+        this._saveDirty = false;
         try {
-            fs.writeFileSync(QUEUE_FILE, JSON.stringify(this.queue, null, 2));
-            fs.writeFileSync(DEAD_LETTER_FILE, JSON.stringify(this.deadLetter, null, 2));
+            const queueJson = JSON.stringify(this.queue);
+            const deadJson = JSON.stringify(this.deadLetter);
+            await Promise.all([
+                fs.promises.writeFile(QUEUE_FILE, queueJson),
+                fs.promises.writeFile(DEAD_LETTER_FILE, deadJson)
+            ]);
         } catch (err) {
             log('ERROR', 'QUEUE', 'Failed to save queue to disk', { err: err.message });
+        } finally {
+            this._saving = false;
+            if (this._saveDirty) {
+                this.save();
+            }
         }
     }
 
-    enqueue(msg, priority = 'normal') {
-        const item = {
+    _buildItem(msg, priority) {
+        return {
             id: 'msg_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
             ...msg,
             priority,
@@ -152,23 +203,45 @@ class MessageQueue {
             enqueuedAt: new Date().toISOString(),
             nextRetryAt: Date.now()
         };
+    }
+
+    _insertBatch(items, priority) {
+        if (items.length === 0) return;
         if (priority === 'urgent') {
-            this.queue.unshift(item);
+            // Insert urgent batch right after existing urgent items in O(N + M) once (instead of O(M * N))
+            let insertAt = 0;
+            while (insertAt < this.queue.length && this.queue[insertAt].priority === 'urgent') {
+                insertAt++;
+            }
+            this.queue.splice(insertAt, 0, ...items);
+            this.urgentCount += items.length;
         } else {
-            this.queue.push(item);
+            this.queue.push(...items);
+            this.normalCount += items.length;
         }
-        stats.queued++;
+        stats.queued += items.length;
         this.save();
+    }
+
+    enqueue(msg, priority = 'normal') {
+        if (this.queue.length >= MAX_QUEUE_SIZE) {
+            log('WARN', 'QUEUE', 'Queue capacity reached, dropping incoming message', { max: MAX_QUEUE_SIZE, phone: msg.phone });
+            return null;
+        }
+        const item = this._buildItem(msg, priority);
+        this._insertBatch([item], priority);
         log('INFO', 'QUEUE', `Enqueued message (${priority})`, { id: item.id, phone: item.phone });
         return item.id;
     }
 
     enqueueAll(messages, priority = 'normal') {
-        const ids = [];
-        for (const msg of messages) {
-            ids.push(this.enqueue(msg, priority));
-        }
-        return ids;
+        const available = Math.max(0, MAX_QUEUE_SIZE - this.queue.length);
+        const batch = messages.slice(0, available);
+        if (batch.length === 0) return [];
+        const items = batch.map(msg => this._buildItem(msg, priority));
+        this._insertBatch(items, priority);
+        log('INFO', 'QUEUE', `Batch enqueued ${items.length} messages (${priority})`);
+        return items.map(i => i.id);
     }
 
     startProcessor() {
@@ -184,6 +257,15 @@ class MessageQueue {
         }
     }
 
+    _removeAt(idx) {
+        const [removed] = this.queue.splice(idx, 1);
+        if (removed) {
+            if (removed.priority === 'urgent') this.urgentCount = Math.max(0, this.urgentCount - 1);
+            else this.normalCount = Math.max(0, this.normalCount - 1);
+        }
+        return removed;
+    }
+
     async processNext() {
         if (this.processing || clientStatus !== 'CONNECTED') return;
         const now = Date.now();
@@ -195,7 +277,7 @@ class MessageQueue {
 
         try {
             await sendWhatsAppMessage(msg);
-            this.queue.splice(idx, 1);
+            this._removeAt(idx);
             stats.sent++;
             stats.lastSentAt = new Date().toISOString();
             log('INFO', 'QUEUE', `✅ Message sent`, { id: msg.id, phone: msg.phone, retries: msg.retries });
@@ -205,8 +287,11 @@ class MessageQueue {
             if (msg.retries >= MAX_RETRIES) {
                 msg.failedAt = new Date().toISOString();
                 msg.lastError = err.message;
-                this.deadLetter.push(msg);
-                this.queue.splice(idx, 1);
+                // Strip large base64 media payloads before dead-letter archival to bound RAM/disk
+                const deadCopy = msg.media ? { ...msg, media: '[stripped-media]' } : msg;
+                this.deadLetter.push(deadCopy);
+                this._trimDeadLetter();
+                this._removeAt(idx);
                 stats.failed++;
                 stats.dropped++;
                 log('ERROR', 'QUEUE', `❌ Message permanently failed (dead letter)`, { id: msg.id, phone: msg.phone });
@@ -225,14 +310,26 @@ class MessageQueue {
         return {
             pending: this.queue.length,
             deadLetter: this.deadLetter.length,
-            urgentCount: this.queue.filter(m => m.priority === 'urgent').length,
-            normalCount: this.queue.filter(m => m.priority === 'normal').length,
+            urgentCount: this.urgentCount,
+            normalCount: this.normalCount,
             nextProcessIn: `${SEND_INTERVAL_MS}ms`
         };
     }
 
     clear(type = 'pending') {
         if (type === 'dead') {
+            const count = this.deadLetter.length;
+            this.deadLetter = [];
+            this.save();
+            return count;
+        }
+        const count = this.queue.length;
+        this.queue = [];
+        this.urgentCount = 0;
+        this.normalCount = 0;
+        this.save();
+        return count;
+    }
             const count = this.deadLetter.length;
             this.deadLetter = [];
             this.save();
@@ -607,9 +704,9 @@ app.post('/generate-pdf', requireInternalSecret, express.json({ limit: '10mb' })
     if (!html) return res.status(400).json({ success: false, error: 'HTML content required' });
 
     const sanitizedHtml = html
-        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-        .replace(/<iframe[^>]*>.*?<\/iframe>/gi, '')
-        .replace(/\bon\w+\s*=/gi, 'data-removed=');
+        .replace(PDF_SCRIPT_RE, '')
+        .replace(PDF_IFRAME_RE, '')
+        .replace(PDF_EVENT_HANDLER_RE, 'data-removed=');
 
     let browser = null;
     let page = null;
